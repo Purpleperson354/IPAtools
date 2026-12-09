@@ -1,3 +1,17 @@
+name: Sign IPA
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: 'Direct URL to unsigned .ipa or .sca (optional if placed in IPA/)'
+        required: false
+
+jobs:
+  sign:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
       - name: Import Certificate into Keychain
         run: |
           P12=$(find CERTIFICATE -maxdepth 1 ! -name "*..ignore*" -name "*.p12" | head -n 1)
@@ -5,14 +19,42 @@
           [ -z "$P12" ] && echo "Missing .p12 in CERTIFICATE/" && exit 1
           P12_PASS=""
           [ -n "$PASS_FILE" ] && P12_PASS=$(tr -d '\r\n' < "$PASS_FILE")
-
           openssl pkcs12 -in "$P12" -passin "pass:$P12_PASS" -legacy -nodes -out /tmp/cert.pem 2>/dev/null || \
           openssl pkcs12 -in "$P12" -passin "pass:$P12_PASS" -nodes -out /tmp/cert.pem
           openssl pkcs12 -export -in /tmp/cert.pem -passout "pass:$P12_PASS" -out /tmp/modern.p12
-
           security create-keychain -p "temp1234" build.keychain
           security default-keychain -s build.keychain
           security unlock-keychain -p "temp1234" build.keychain
           security import /tmp/modern.p12 -k build.keychain -P "$P12_PASS" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "temp1234" build.keychain
           rm -f /tmp/cert.pem /tmp/modern.p12
+
+      - name: Unpack and Sign IPA/SCA
+        env:
+          IPA_URL: ${{ github.event.inputs.ipa_url }}
+        run: |
+          mkdir -p work output
+          if [ -n "$IPA_URL" ]; then
+            curl -L "$IPA_URL" -o work/input.ipa
+            OUT_NAME="Signed_Remote.ipa"
+          else
+            SRC=$(find IPA -maxdepth 1 -type f ! -name "*..ignore*" \( -name "*.ipa" -o -name "*.sca" \) | head -n 1)
+            [ -z "$SRC" ] && echo "No .ipa or .sca found in IPA/" && exit 1
+            cp "$SRC" work/input.ipa
+            OUT_NAME="Signed_$(basename "$SRC")"
+          fi
+          PROV=$(find CERTIFICATE -maxdepth 1 ! -name "*..ignore*" -name "*.mobileprovision" | head -n 1)
+          security cms -D -i "$PROV" > work/prov.plist
+          /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' work/prov.plist > work/ent.plist
+          CERT_ID=$(security find-identity -v -p codesigning build.keychain | head -n 1 | awk -F'"' '{print $2}')
+          unzip -q work/input.ipa -d work/extracted
+          APP=$(find work/extracted/Payload -maxdepth 1 -name "*.app" | head -n 1)
+          cp "$PROV" "$APP/embedded.mobileprovision"
+          find "$APP" \( -name "*.dylib" -o -name "*.framework" -o -name "*.appex" \) -exec codesign --force --sign "$CERT_ID" --generate-entitlement-der {} +
+          codesign --force --sign "$CERT_ID" --entitlements work/ent.plist --generate-entitlement-der "$APP"
+          cd work/extracted && zip -qr "../../output/$OUT_NAME" Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Signed-Package
+          path: output/*
